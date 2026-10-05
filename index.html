@@ -286,10 +286,19 @@ async function loadAllCases(){
 var CASES=[];
 function firstWord(s){ return (s||"").trim().split(/\s+/)[0]||""; }
 function lastWord(s){ var p=(s||"").trim().split(/\s+/); return p[p.length-1]||""; }
+/* Mirrors desktop AXIS caseName() exactly: override > MC = first child's name >
+   PrivatePet = petitioner > otherwise respondent. Keep in sync with App/renderer.html. */
 function caseName(c){
-  if(c.nameOverride) return c.nameOverride;
-  var p=c.parties&&c.parties.pet; if(!p) return c.id||"Case";
-  return lastWord(p.fullName)+", "+firstWord(p.fullName);
+  if(c.nameOverride && String(c.nameOverride).trim()) return String(c.nameOverride).trim();
+  if(c.type==="MC"){
+    var ch=c.children||[]; if(!ch.length) return "[No children]";
+    var last=lastWord(ch[0].fullName);
+    if(ch.length===1) return last+", "+firstWord(ch[0].fullName);
+    return last+", "+ch.map(function(k){ return (firstWord(k.fullName)||"?")[0]; }).join("");
+  }
+  var pp=c.parties||{}; var w=c.type==="PrivatePet"?pp.pet:pp.resp; w=w||pp.pet||pp.resp;
+  if(!w) return c.id||"Case";
+  return lastWord(w.fullName)+", "+firstWord(w.fullName);
 }
 function captionParts(c){
   if(c.captionOverride){ var m=c.captionOverride.split(/\s+v\.?\s+/i); if(m.length===2) return [m[0],m[1]]; }
