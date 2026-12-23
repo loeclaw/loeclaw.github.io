@@ -190,7 +190,7 @@ var REDIRECT_URI = "https://loeclaw.github.io";
 var CASES_PATH = "/LOEC FILES/00_Claude/CASE MANAGER/Data/cases";   // Full-Dropbox path to the case files
 var LS = {
   refresh: "axis_refresh", verifier: "axis_pkce_verifier",
-  cases: "axis_cases", asof: "axis_asof",
+  cases: "axis_cases", files: "axis_files", asof: "axis_asof",
   lockKind: "axis_lock_kind", pinHash: "axis_pin_hash", cred: "axis_cred_id"
 };
 
@@ -238,7 +238,7 @@ async function getAccessToken(){
   if(!refresh) throw new Error("no refresh token");
   var body=new URLSearchParams({grant_type:"refresh_token", refresh_token:refresh, client_id:APP_KEY});
   var r=await fetch("https://api.dropboxapi.com/oauth2/token",{method:"POST", body:body});
-  if(!r.ok) throw new Error("refresh failed");
+  if(!r.ok) throw new Error((r.status===400||r.status===401)?"signin":"refresh failed");
   var j=await r.json();
   _access=j.access_token; _accessExp=now + (j.expires_in||14400)*1000;
   return _access;
@@ -269,17 +269,49 @@ async function dbxDownload(path){
   if(!r.ok) throw new Error("download "+r.status);
   return await r.text();
 }
+/* Cached case files: { path: {rev, c} }. Only files whose Dropbox rev changed are downloaded,
+   six at a time, and progress is saved as it goes, so closing the app early loses nothing.
+   A file that fails to download keeps its last good copy and is reported on the case list. */
+var FILES={};
+function readCache(){
+  try{ FILES=JSON.parse(localStorage.getItem(LS.files)||"{}")||{}; }catch(e){ FILES={}; }
+  var cs=casesFromFiles();
+  if(!cs.length){ try{ cs=JSON.parse(localStorage.getItem(LS.cases)||"[]"); }catch(e){ cs=[]; } }
+  return cs;
+}
+function casesFromFiles(){
+  return Object.keys(FILES).map(function(k){ return FILES[k].c; })
+    .sort(function(a,b){ return caseName(a).localeCompare(caseName(b)); });
+}
+function saveCache(){
+  try{ localStorage.removeItem(LS.cases); localStorage.setItem(LS.files, JSON.stringify(FILES)); }catch(e){}
+}
+function wait(ms){ return new Promise(function(ok){ setTimeout(ok,ms); }); }
+async function fetchCase(path){
+  for(var n=0;;n++){
+    try{ return JSON.parse(await dbxDownload(path)); }
+    catch(e){ if(n>=2) throw e; await wait(800*(n+1)); }
+  }
+}
 async function loadAllCases(){
   var entries=await dbxList(CASES_PATH);
   var files=entries.filter(function(e){ return e[".tag"]==="file" && /\.json$/i.test(e.name); });
-  var cases=[];
-  for(var i=0;i<files.length;i++){
-    try{ var txt=await dbxDownload(files[i].path_lower); cases.push(JSON.parse(txt)); }catch(e){}
+  var live={}; files.forEach(function(f){ live[f.path_lower]=1; });
+  Object.keys(FILES).forEach(function(k){ if(!live[k]) delete FILES[k]; });
+  var todo=files.filter(function(f){ var h=FILES[f.path_lower]; return !h || h.rev!==f.rev; });
+  var next=0, done=0, failed=0;
+  async function worker(){
+    while(next<todo.length){
+      var f=todo[next++];
+      try{ FILES[f.path_lower]={rev:f.rev, c:await fetchCase(f.path_lower)}; if(++done%12===0) saveCache(); }
+      catch(e){ failed++; }
+    }
   }
-  cases.sort(function(a,b){ return caseName(a).localeCompare(caseName(b)); });
-  localStorage.setItem(LS.cases, JSON.stringify(cases));
-  var stamp=new Date().toISOString(); localStorage.setItem(LS.asof, stamp);
-  return cases;
+  await Promise.all([1,2,3,4,5,6].map(worker));
+  saveCache();
+  if(todo.length && failed===todo.length) throw new Error("download failed");
+  if(!failed) localStorage.setItem(LS.asof, new Date().toISOString());
+  return {cases:casesFromFiles(), failed:failed};
 }
 
 /* ---------------- data shaping ---------------- */
@@ -340,13 +372,22 @@ function renderList(filter){
       '</div><div class="sub">'+esc(sub)+'</div></div><span class="chev">&#8250;</span></div>';
   }).join("");
   $("listRows").innerHTML = html || '<div class="empty">No matching cases.</div>';
+  drawStatus();
+}
+
+var _status="";
+function drawStatus(){
   var stamp=localStorage.getItem(LS.asof);
-  $("asof").textContent = stamp ? ("Updated "+new Date(stamp).toLocaleString()) : "";
+  var last=stamp ? ("Updated "+new Date(stamp).toLocaleString()) : "";
+  $("asof").textContent = [_status,last].filter(Boolean).join(" · ");
+  if(_status==="Sign in again to update") $("asof").onclick=startSignIn; else $("asof").onclick=null;
 }
 
 /* ---------------- render: overview ---------------- */
+var _openId=null;
 function openCase(idx){
   var c=CASES[idx]; if(!c) return;
+  _openId=c.id;
   var cp=captionParts(c);
   var st=(c.status||"Active");
   var stCls = st==="Active" ? "active" : "other";
@@ -393,8 +434,15 @@ function contactLines(obj, opts){
   }
   return out;
 }
+/* Same test as desktop AXIS: the former flag, or the legacy "SUBBED OUT - " name. */
+function isOut(a){ return !!a.former || /^\s*SUBBED\s*OUT\b/i.test(a.fullName||""); }
+function attyCards(list, roleLbl){   // everyone on that side, current counsel first
+  return list.filter(function(a){ return !isOut(a); }).concat(list.filter(isOut))
+    .map(function(a){ return attyCard(a, roleLbl); }).join("");
+}
 function attyCard(a, roleLbl){
   if(!a) return "";
+  if(isOut(a)) roleLbl+=" · Subbed out";
   return '<div class="atty"><div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">'+
     '<div class="aname">'+esc(a.fullName)+'</div><span class="arole">Atty · '+esc(roleLbl)+'</span></div>'+
     (a.firmName?'<div class="afirm">'+esc(a.firmName)+'</div>':'')+
@@ -406,7 +454,7 @@ function renderContacts(){
   $("contactsBackLbl").textContent = caseName(c).split(",")[0];
   var isMC = c.type==="MC";
   var atts=c.attorneys||[];
-  var partyCount = 2 + atts.length;
+  var partyCount = 2 + atts.filter(function(a){ return !isOut(a); }).length;
   var clientCount = (c.clients||[]).length;
   var collCount = (c.collaterals||[]).length;
   var tabs='<div class="tabs">'+
@@ -417,16 +465,18 @@ function renderContacts(){
   var body="";
   if(_contactTab==="parties"){
     var pet=c.parties&&c.parties.pet, resp=c.parties&&c.parties.resp;
-    var petAtty=atts.filter(function(a){return a.forParty==="pet";})[0];
-    var respAtty=atts.filter(function(a){return a.forParty==="resp";})[0];
-    body += partyCard(pet, partyRole(pet)||"Petitioner") + attyCard(petAtty, partyRole(pet)||"Pet");
-    body += partyCard(resp, partyRole(resp)||"Respondent") + attyCard(respAtty, partyRole(resp)||"Resp");
+    var petAttys=atts.filter(function(a){return a.forParty==="pet";});
+    var respAttys=atts.filter(function(a){return a.forParty==="resp";});
+    var otherAttys=atts.filter(function(a){return a.forParty!=="pet"&&a.forParty!=="resp";});
+    body += partyCard(pet, partyRole(pet)||"Petitioner") + attyCards(petAttys, partyRole(pet)||"Pet");
+    body += partyCard(resp, partyRole(resp)||"Respondent") + attyCards(respAttys, partyRole(resp)||"Resp");
+    body += attyCards(otherAttys, "Counsel");
   } else if(_contactTab==="client"){
     var cl=c.clients||[];
     body += cl.length ? cl.map(function(x){ return partyCard(x, "Client"); }).join("") : '<div class="empty">No client on file.</div>';
   } else {
     var co=c.collaterals||[];
-    body += co.length ? co.map(function(x){ return partyCard(x, x.otherRole||"Collateral"); }).join("") : '<div class="empty">No collaterals on file.</div>';
+    body += co.length ? co.map(function(x){ return partyCard(x, (x.otherRole||"Collateral")+(x.former?" · Former":"")); }).join("") : '<div class="empty">No collaterals on file.</div>';
   }
   $("contactsBody").innerHTML = tabs + body +
     '<div class="foot">Tap to call or email. Contacts stay here — not saved to your iPhone Contacts.</div>';
@@ -516,9 +566,30 @@ function enterApp(){
   show("list");
   refreshInBackground();
 }
+var _refreshing=false, _lastRefresh=0;
 async function refreshInBackground(){
-  try{ CASES=await loadAllCases(); renderList($("searchInput").value||""); }catch(e){}
+  if(_refreshing) return;
+  _refreshing=true; _status="Updating…"; drawStatus();
+  try{
+    var res=await loadAllCases();
+    _lastRefresh=Date.now();
+    _status=res.failed ? (res.failed+" case"+(res.failed===1?"":"s")+" couldn't update") : "";
+    useCases(res.cases);
+  }catch(e){ _status = (e&&e.message==="signin") ? "Sign in again to update" : "Couldn't update"; drawStatus(); }
+  _refreshing=false;
 }
+/* Swap in fresh cases and redraw whatever is open, matched by case id (list positions move). */
+function useCases(cases){
+  CASES=cases; renderList($("searchInput").value||"");
+  function at(id){ for(var i=0;i<CASES.length;i++) if(CASES[i].id===id) return i; return -1; }
+  var y=window.scrollY;
+  if(_contactCase){ var k=at(_contactCase.id); if(k>=0){ _contactCase=CASES[k]; if(!$("contacts").classList.contains("hidden")){ renderContacts(); window.scrollTo(0,y); } } }
+  if(!$("overview").classList.contains("hidden")){ var i=at(_openId); if(i>=0){ openCase(i); window.scrollTo(0,y); } }
+}
+/* iPhone keeps the app in memory for days, so also refresh each time it is brought back up. */
+document.addEventListener("visibilitychange", function(){
+  if(document.visibilityState==="visible" && CASES.length && Date.now()-_lastRefresh>60000) refreshInBackground();
+});
 function needLock(){ return !!localStorage.getItem(LS.lockKind); }
 
 async function boot(){
@@ -535,11 +606,11 @@ async function boot(){
   // 2) no refresh token → must sign in
   if(!localStorage.getItem(LS.refresh) && !_access){ show("auth"); return; }
   // 3) load cached cases for instant view
-  try{ CASES=JSON.parse(localStorage.getItem(LS.cases)||"[]"); }catch(e){ CASES=[]; }
+  CASES=readCache();
   // 4) first-ever load with no cache → fetch before showing
   if(!CASES.length){
     $("loadingMsg").textContent="Loading your cases…"; show("loading");
-    try{ CASES=await loadAllCases(); }catch(e){ $("authErr").textContent="Couldn't load cases. Pull the app again."; }
+    try{ CASES=(await loadAllCases()).cases; }catch(e){ $("authErr").textContent="Couldn't load cases. Pull the app again."; }
   }
   // 5) lock gate
   if(needLock()){ showLock(); return; }
